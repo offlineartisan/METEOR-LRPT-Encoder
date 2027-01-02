@@ -26,6 +26,35 @@ correct_reed_solomon *correct_reed_solomon_create(field_operation_t primitive_po
 
     rs->generator = reed_solomon_build_generator(rs->field, rs->min_distance, rs->first_consecutive_root, rs->generator_root_gap, rs->generator, rs->generator_roots);
 
+    if (rs->min_distance == 32) {
+        rs->gen_mul64 = malloc(256 * 4 * sizeof(uint64_t));
+        if (rs->gen_mul64) {
+            for (unsigned int fb = 0; fb < 256; fb++) {
+                for (unsigned int w = 0; w < 4; w++) {
+                    uint64_t word = 0;
+                    for (unsigned int k = 0; k < 8; k++) {
+                        unsigned int j = w * 8 + k;
+                        field_element_t c = field_mul(rs->field, (field_element_t)fb,
+                                                      rs->generator.coeff[31 - j]);
+                        word |= ((uint64_t)c) << (8 * k);
+                    }
+                    rs->gen_mul64[fb * 4 + w] = word;
+                }
+            }
+        }
+    } else if (rs->min_distance > 0) {
+        rs->gen_mul = malloc(256 * rs->min_distance * sizeof(field_element_t));
+        if (rs->gen_mul) {
+            for (unsigned int fb = 0; fb < 256; fb++) {
+                field_element_t *row = rs->gen_mul + fb * rs->min_distance;
+                for (size_t j = 0; j < rs->min_distance; j++) {
+                    row[j] = field_mul(rs->field, (field_element_t)fb,
+                                       rs->generator.coeff[rs->min_distance - 1 - j]);
+                }
+            }
+        }
+    }
+
     rs->encoded_polynomial = polynomial_create(rs->block_length - 1);
     rs->encoded_remainder = polynomial_create(rs->block_length - 1);
 
@@ -38,6 +67,8 @@ void correct_reed_solomon_destroy(correct_reed_solomon *rs) {
     field_destroy(rs->field);
     polynomial_destroy(rs->generator);
     free(rs->generator_roots);
+    free(rs->gen_mul64);
+    free(rs->gen_mul);
     polynomial_destroy(rs->encoded_polynomial);
     polynomial_destroy(rs->encoded_remainder);
     if (rs->has_init_decode) {

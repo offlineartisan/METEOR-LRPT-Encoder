@@ -45,6 +45,13 @@ struct correct_reed_solomon {
     field_element_t *generator_roots;
     field_logarithm_t **generator_root_exp;
 
+    /* Precomputed generator multiplication tables for systematic LFSR encoding.
+     * For min_distance == 32 (e.g. CCSDS RS(255,223)), gen_mul64 stores 256 rows
+     * of 4 little-endian packed uint64_t words (8,192 bytes total).
+     * For other min_distance values, gen_mul stores 256 * min_distance bytes. */
+    uint64_t *gen_mul64;
+    field_element_t *gen_mul;
+
     polynomial_t encoded_polynomial;
     polynomial_t encoded_remainder;
 

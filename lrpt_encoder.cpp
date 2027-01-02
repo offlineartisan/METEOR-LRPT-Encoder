@@ -54,16 +54,13 @@ static inline void append_be16(std::vector<uint8_t>& out, uint16_t v) {
     out.push_back(static_cast<uint8_t>(v & 0xFF));
 }
 
-static inline std::vector<uint8_t> destuff_ff00(const std::vector<uint8_t>& in) {
-    std::vector<uint8_t> out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size(); ++i) {
+static inline void append_destuffed_ff00(std::vector<uint8_t>& out, const uint8_t* in, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
         const uint8_t b = in[i];
         out.push_back(b);
-        if (b == 0xFF && i + 1 < in.size() && in[i + 1] == 0x00)
+        if (b == 0xFF && i + 1 < len && in[i + 1] == 0x00)
             ++i; // skip stuffed 0x00
     }
-    return out;
 }
 
 static inline void write_rs(uint8_t* frame) {
@@ -258,8 +255,13 @@ static std::vector<uint8_t> jpeg_encode(const Image& img, int quality) {
 // -----------------------------------------------------------------------------
 // Split JPEG entropy at RST markers
 // -----------------------------------------------------------------------------
+struct EntropySpan {
+    size_t offset;
+    size_t length;
+};
+
 struct EntropyChunks {
-    std::vector<std::vector<uint8_t>> chunks; // one per 14-MCU interval
+    std::vector<EntropySpan> spans; // one per 14-MCU interval
 };
 
 static EntropyChunks split_entropy(const std::vector<uint8_t>& jpg) {
@@ -288,10 +290,7 @@ static EntropyChunks split_entropy(const std::vector<uint8_t>& jpg) {
         if (b == 0x00) { cursor += 2; continue; } // stuffed FF 00
 
         if (b >= 0xD0 && b <= 0xD7) { // RSTn
-            if (cursor > chunk_start)
-                ec.chunks.emplace_back(jpg.begin() + chunk_start, jpg.begin() + cursor);
-            else
-                ec.chunks.emplace_back();
+            ec.spans.push_back(EntropySpan{ chunk_start, cursor - chunk_start });
             cursor += 2;
             chunk_start = cursor;
             continue;
@@ -299,16 +298,16 @@ static EntropyChunks split_entropy(const std::vector<uint8_t>& jpg) {
 
         if (b == 0xD9) {
             if (cursor > chunk_start)
-                ec.chunks.emplace_back(jpg.begin() + chunk_start, jpg.begin() + cursor);
+                ec.spans.push_back(EntropySpan{ chunk_start, cursor - chunk_start });
             break;
         }
 
         if (cursor > chunk_start)
-            ec.chunks.emplace_back(jpg.begin() + chunk_start, jpg.begin() + cursor);
+            ec.spans.push_back(EntropySpan{ chunk_start, cursor - chunk_start });
         break;
     }
 
-    if (ec.chunks.empty()) fatal("No entropy chunks found");
+    if (ec.spans.empty()) fatal("No entropy chunks found");
     return ec;
 }
 
@@ -334,22 +333,20 @@ static inline uint16_t take_seq() {
 // gf: 1=FIRST, 0=CONT, 2=LAST, 3=STANDALONE
 static void make_space_packet(std::vector<uint8_t>& out,
     uint16_t apid, uint8_t gf, uint16_t seq14,
-    const std::vector<uint8_t>& entropy_clean,
+    const uint8_t* raw_entropy, size_t raw_len,
     uint8_t mcu_for_meta,
     uint8_t quality_byte) {
-    size_t meta_len = 14;
-    size_t payload_len = meta_len + entropy_clean.size();
-    if (payload_len > 65536) fatal("Packet payload too large");
-    uint16_t pdl = payload_len ? static_cast<uint16_t>(payload_len - 1) : 0;
+    out.clear();
+    out.reserve(6 + 14 + raw_len);
 
     const uint16_t pw = primary_word_for_apid(apid);
     uint16_t seqw = static_cast<uint16_t>((static_cast<uint16_t>(gf) << 14) | (seq14 & 0x3FFF));
 
     ////////////////////////////////
-    // Primary header
+    // Primary header (pdl patched once destuffed length is known)
     append_be16(out, pw);
     append_be16(out, seqw);
-    append_be16(out, pdl);
+    append_be16(out, 0);
 
     ////////////////////////////////
     // Secondary header
@@ -363,11 +360,18 @@ static void make_space_packet(std::vector<uint8_t>& out,
     out.push_back(quality_byte);
 
     ////////////////////////////////
-    // JPEG entropy payload
-    out.insert(out.end(), entropy_clean.begin(), entropy_clean.end());
+    // JPEG entropy payload (destuffed directly into packet buffer)
+    append_destuffed_ff00(out, raw_entropy, raw_len);
+
+    const size_t payload_len = out.size() - 6;
+    if (payload_len > 65536) fatal("Packet payload too large");
+    const uint16_t pdl = payload_len ? static_cast<uint16_t>(payload_len - 1) : 0;
+    out[4] = static_cast<uint8_t>(pdl >> 8);
+    out[5] = static_cast<uint8_t>(pdl & 0xFF);
 }
 
 static void make_service_packet(std::vector<uint8_t>& out) {
+    out.clear();
     const uint16_t pw = primary_word_no_sechdr(LRPT::APID_SVC);
     uint16_t seqw = static_cast<uint16_t>((3u << 14) | take_seq());
     uint16_t pdl = 0;
@@ -417,30 +421,32 @@ struct AOS_Packer {
         reset_frame();
     }
 
-    // XOR CCSDS PN
+    // XOR CCSDS PN (1020 == 4 * 255, avoiding per-byte modulo)
     static inline void prbs_xor_payload(uint8_t* f1024) {
         uint8_t* p = f1024 + 4;
-        for (size_t i = 0; i < 1020; ++i)
-            p[i] ^= CCSDS_PN[i % 255];
-    }
-
-    // In-place NRZ-M on packed bytes
-    inline void nrzm_encode_inplace(uint8_t* data, size_t n) {
-        for (size_t j = 0; j < n; ++j) {
-            uint8_t in = data[j];
-            uint8_t out = 0;
-            for (int b = 7; b >= 0; --b) {
-                uint8_t bit = static_cast<uint8_t>((in >> b) & 1);
-                uint8_t s = static_cast<uint8_t>(bit ^ (nrzm_prev & 1));
-                nrzm_prev = s; // previous OUTPUT bit
-                out |= static_cast<uint8_t>(s << b);
-            }
-            data[j] = out;
+        for (size_t blk = 0; blk < 4; ++blk) {
+            uint8_t* dst = p + blk * 255;
+            for (size_t i = 0; i < 255; ++i)
+                dst[i] ^= CCSDS_PN[i];
         }
     }
 
+    // In-place NRZ-M on packed bytes (MSB-to-LSB SWAR prefix-XOR)
+    inline void nrzm_encode_inplace(uint8_t* data, size_t n) {
+        uint8_t prev = static_cast<uint8_t>(nrzm_prev & 1u);
+        for (size_t j = 0; j < n; ++j) {
+            uint8_t y = data[j];
+            y ^= static_cast<uint8_t>(y >> 1);
+            y ^= static_cast<uint8_t>(y >> 2);
+            y ^= static_cast<uint8_t>(y >> 4);
+            y ^= static_cast<uint8_t>(prev ? 0xFFu : 0x00u);
+            data[j] = y;
+            prev = static_cast<uint8_t>(y & 1u);
+        }
+        nrzm_prev = prev;
+    }
+
     void reset_frame() {
-        std::fill(frame.begin(), frame.end(), 0);
         // ASM
         frame[0] = 0x1A; frame[1] = 0xCF; frame[2] = 0xFC; frame[3] = 0x1D;
         // TFID (version+VCID)
@@ -457,6 +463,11 @@ struct AOS_Packer {
     }
 
     void finalize_frame() {
+        // Zero any unwritten MPDU tail bytes before computing RS parity
+        if (mpdu_pos < LRPT::MPDU_BYTES) {
+            std::memset(&frame[LRPT::HEADER_BYTES + mpdu_pos], 0, LRPT::MPDU_BYTES - mpdu_pos);
+        }
+
         // Fill FHP
         const uint16_t fhp = (first_header_pos < 0) ? 0x07FFu : static_cast<uint16_t>(first_header_pos);
         frame[12] = static_cast<uint8_t>(fhp >> 8);
@@ -548,28 +559,35 @@ int main(int argc, char** argv) try {
         std::cout << "Geometry: " << W << "x" << H << "  blocks: " << blocks_x << " x " << blocks_y << "\n";
 
     // JPEG encode each channel and split entropy
-    struct Channel { uint16_t apid; std::vector<std::vector<uint8_t>> chunks; };
+    struct Channel { uint16_t apid; std::vector<uint8_t> jpg; std::vector<EntropySpan> spans; };
     std::vector<Channel> channels; channels.reserve(3);
 
     for (auto& kv : inputs) {
         if (cfg.verbose) std::cout << "Encoding JPEG for APID " << kv.first << "..." << std::flush;
         auto jpg = jpeg_encode(kv.second, cfg.quality);
         auto ec = split_entropy(jpg);
-        if (cfg.verbose) std::cout << " found " << ec.chunks.size() << " intervals\n";
-        channels.emplace_back(Channel{ kv.first, std::move(ec.chunks) });
+        if (cfg.verbose) std::cout << " found " << ec.spans.size() << " intervals\n";
+        channels.emplace_back(Channel{ kv.first, std::move(jpg), std::move(ec.spans) });
     }
 
     // Sort channels once for deterministic APID order
     std::sort(channels.begin(), channels.end(), [](const Channel& a, const Channel& b) { return a.apid < b.apid; });
 
     for (auto& ch : channels) {
-        if (static_cast<int>(ch.chunks.size()) != intervals_total)
+        if (static_cast<int>(ch.spans.size()) != intervals_total)
             fatal("APID " + std::to_string(ch.apid) + ": unexpected interval count");
     }
 
-    // Build packets row‑major: for each 8‑line row, emit 14 intervals per APID.
-    std::vector<std::vector<uint8_t>> packets;
-    packets.reserve(static_cast<size_t>(intervals_total) * 3 + blocks_y);
+    // Stream packets row-major directly into CADU frames
+    std::ofstream fout(cfg.output, std::ios::binary);
+    if (!fout) fatal("Cannot create output: " + cfg.output);
+
+    if (cfg.verbose) std::cout << "Packing into CADU...\n";
+    AOS_Packer packer(fout, cfg.output, cfg.mode == AppConfig::Mode::TX);
+
+    std::vector<uint8_t> pkt;
+    pkt.reserve(2048);
+    size_t packet_count = 0;
 
     auto emit_row_for = [&](int row, const Channel& ch) {
         int base = row * intervals_per_row;
@@ -579,42 +597,34 @@ int main(int argc, char** argv) try {
             bool is_last = (s == intervals_per_row - 1);
             uint8_t gf = is_first ? 1 : (is_last ? 2 : 0); // FIRST/CONT/LAST
 
-            // Cleaned entropy slice for this 14‑MCU interval
-            auto& raw = ch.chunks[idx];
-            auto cleaned = destuff_ff00(raw);
+            const EntropySpan span = ch.spans[idx];
+            const uint8_t* raw_ptr = span.length ? (ch.jpg.data() + span.offset) : nullptr;
 
-            std::vector<uint8_t> pkt; pkt.reserve(64 + 14 + cleaned.size());
             uint8_t mcu_val = static_cast<uint8_t>(s * LRPT::MCUS_PER_SEGMENT); // 0,14,...,182
             uint8_t qbyte = static_cast<uint8_t>(cfg.quality);
 
-            make_space_packet(pkt, ch.apid, gf, take_seq(), cleaned, mcu_val, qbyte);
-            packets.emplace_back(std::move(pkt));
+            make_space_packet(pkt, ch.apid, gf, take_seq(), raw_ptr, span.length, mcu_val, qbyte);
+            packer.write_packet(pkt);
+            ++packet_count;
         }
     };
 
     for (int row = 0; row < blocks_y; ++row) {
         for (const auto& ch : channels)
             emit_row_for(row, ch);
-        
+
         // Service packet once per row
-        std::vector<uint8_t> svc;
-        make_service_packet(svc);
-        packets.emplace_back(std::move(svc));
+        make_service_packet(pkt);
+        packer.write_packet(pkt);
+        ++packet_count;
     }
 
-    // Pack into CADU frames
-    std::ofstream fout(cfg.output, std::ios::binary);
-    if (!fout) fatal("Cannot create output: " + cfg.output);
-
-    if (cfg.verbose) std::cout << "Packing into CADU...\n";
-    AOS_Packer packer(fout, cfg.output, cfg.mode == AppConfig::Mode::TX);
-    for (auto& pkt : packets) packer.write_packet(pkt);
     packer.flush();
     fout.close();
 
     if (cfg.verbose) {
         std::cout << "Done. Wrote: " << cfg.output << (cfg.mode == AppConfig::Mode::TX ? " (TX mode)" : "") << "\n";
-        std::cout << "Packets: " << packets.size() << " (~ " << (blocks_y * (LRPT::SEGMENTS_PER_STRIP * 3 + 1)) << ")\n";
+        std::cout << "Packets: " << packet_count << " (~ " << (blocks_y * (LRPT::SEGMENTS_PER_STRIP * 3 + 1)) << ")\n";
     }
 
     RS::destroy();
